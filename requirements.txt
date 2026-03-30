@@ -1,0 +1,4 @@
+huggingface_hub>=0.24.0
+numpy>=1.26.0
+opencv-contrib-python>=4.10.0
+zxing-cpp>=3.0.0

@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QR Video Scanner</title>
+    <style>
+        :root {
+            --bg: #f4f6f8;
+            --card: #ffffff;
+            --text: #1a1a1a;
+            --muted: #5b616a;
+            --accent: #0b5fff;
+            --danger: #bf1e2e;
+            --border: #d7dde5;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            font-family: "Segoe UI", Tahoma, sans-serif;
+            color: var(--text);
+            background: linear-gradient(180deg, #eef3f8 0%, #f8fafc 100%);
+            min-height: 100vh;
+            display: grid;
+            place-items: center;
+            padding: 16px;
+        }
+
+        main {
+            width: min(720px, 100%);
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 20px;
+            box-shadow: 0 14px 35px rgba(15, 23, 42, 0.08);
+        }
+
+        h1 {
+            margin: 0 0 8px;
+            font-size: 1.4rem;
+        }
+
+        p {
+            margin: 0 0 16px;
+            color: var(--muted);
+        }
+
+        video {
+            width: 100%;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: #111;
+            aspect-ratio: 16 / 9;
+        }
+
+        .controls {
+            margin-top: 12px;
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        button {
+            border: 0;
+            border-radius: 8px;
+            padding: 10px 14px;
+            color: #fff;
+            background: var(--accent);
+            cursor: pointer;
+            font-weight: 600;
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .secondary {
+            background: #334155;
+        }
+
+        label {
+            display: block;
+            margin: 14px 0 6px;
+            font-size: 0.92rem;
+            font-weight: 600;
+        }
+
+        input {
+            width: 100%;
+            padding: 10px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font: inherit;
+        }
+
+        pre {
+            margin: 14px 0 0;
+            background: #0b1220;
+            color: #e7edf7;
+            border-radius: 10px;
+            padding: 12px;
+            min-height: 92px;
+            overflow: auto;
+            font-size: 0.87rem;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+
+        .error {
+            color: var(--danger);
+        }
+    </style>
+</head>
+<body>
+<main>
+    <h1>QR Scan + JSON Sender</h1>
+    <p>Video frame'lerini backend modeline gonderir, bulunan QR metnini JSON olarak POST eder.</p>
+
+    <video id="video" playsinline muted></video>
+
+    <div class="controls">
+        <button id="startBtn" type="button">Start Camera</button>
+        <button id="stopBtn" class="secondary" type="button" disabled>Stop Camera</button>
+    </div>
+
+    <label for="scanUrl">Model scan endpoint</label>
+    <input id="scanUrl" type="text" value="/api/scan" />
+
+    <label for="apiUrl">JSON POST endpoint</label>
+    <input id="apiUrl" type="text" value="/api/qr" />
+
+    <pre id="status">Ready.</pre>
+</main>
+
+<script>
+    const video = document.getElementById("video");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const scanEndpointInput = document.getElementById("scanUrl");
+    const endpointInput = document.getElementById("apiUrl");
+    const statusBox = document.getElementById("status");
+
+    const frameCanvas = document.createElement("canvas");
+    const frameCtx = frameCanvas.getContext("2d", {willReadFrequently: true});
+
+    let stream = null;
+    let scanning = false;
+    let lastValue = "";
+    let lastSentAt = 0;
+    let lastScanAt = 0;
+    let lastStatusAt = 0;
+    let scanInFlight = false;
+    let missStreak = 0;
+    const duplicateCooldownMs = 2000;
+    const scanIntervalMs = 320;
+    const statusIntervalMs = 1500;
+    const normalCaptureMaxSide = 1280;
+    const boostedCaptureMaxSide = 1920;
+
+    function setStatus(message, isError = false) {
+        statusBox.textContent = message;
+        statusBox.classList.toggle("error", isError);
+    }
+
+    function tryParseJson(value) {
+        try {
+            return JSON.parse(value);
+        } catch {
+            return null;
+        }
+    }
+
+    async function sendQrJson(qrValue, scanMeta = null) {
+        const now = Date.now();
+        if (qrValue === lastValue && now - lastSentAt < duplicateCooldownMs) {
+            return;
+        }
+        lastValue = qrValue;
+        lastSentAt = now;
+
+        const parsed = tryParseJson(qrValue);
+        const payload = {
+            qrValue,
+            scannedAt: new Date().toISOString(),
+            isQrContentJson: parsed !== null,
+            qrContentJson: parsed,
+            scanMeta
+        };
+
+        const endpoint = endpointInput.value.trim() || "/api/qr";
+        const response = await fetch(endpoint, {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify(payload)
+        });
+
+        if (!response.ok) {
+            const errorBody = await response.json().catch(() => null);
+            const detail = errorBody?.error ? `: ${errorBody.error}` : "";
+            throw new Error(`HTTP ${response.status}${detail}`);
+        }
+
+        const responseJson = await response.json().catch(() => ({}));
+        const decoderText = scanMeta?.decoder ? `Decoder: ${scanMeta.decoder}\n` : "";
+        setStatus(
+            "QR sent.\n" +
+            `Value: ${qrValue}\n` +
+            decoderText +
+            `Server response: ${JSON.stringify(responseJson, null, 2)}`
+        );
+    }
+
+    async function scanFrameWithModel() {
+        if (scanInFlight) {
+            return null;
+        }
+        if (video.readyState < video.HAVE_ENOUGH_DATA) {
+            return null;
+        }
+        if (video.videoWidth < 2 || video.videoHeight < 2) {
+            return null;
+        }
+
+        scanInFlight = true;
+        try {
+            const srcWidth = video.videoWidth;
+            const srcHeight = video.videoHeight;
+            const dynamicCaptureMaxSide = missStreak >= 6 ? boostedCaptureMaxSide : normalCaptureMaxSide;
+            const scale = Math.min(1, dynamicCaptureMaxSide / Math.max(srcWidth, srcHeight));
+            const targetWidth = Math.max(64, Math.round(srcWidth * scale));
+            const targetHeight = Math.max(64, Math.round(srcHeight * scale));
+
+            frameCanvas.width = targetWidth;
+            frameCanvas.height = targetHeight;
+            frameCtx.drawImage(video, 0, 0, frameCanvas.width, frameCanvas.height);
+            const imageBase64 = frameCanvas.toDataURL("image/png");
+
+            const scanEndpoint = scanEndpointInput.value.trim() || "/api/scan";
+            const response = await fetch(scanEndpoint, {
+                method: "POST",
+                headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({imageBase64})
+            });
+
+            if (!response.ok) {
+                const errorBody = await response.json().catch(() => null);
+                const detail = errorBody?.error ? `: ${errorBody.error}` : "";
+                throw new Error(`HTTP ${response.status}${detail}`);
+            }
+
+            const result = await response.json();
+            if (!result.ok) {
+                throw new Error(result.error || "Model scan failed.");
+            }
+
+            return {
+                ...result,
+                frameWidth: targetWidth,
+                frameHeight: targetHeight
+            };
+        } finally {
+            scanInFlight = false;
+        }
+    }
+
+    async function scanLoop(timestamp) {
+        if (!scanning) {
+            return;
+        }
+
+        if (!lastScanAt || timestamp - lastScanAt >= scanIntervalMs) {
+            lastScanAt = timestamp;
+            try {
+                const result = await scanFrameWithModel();
+                if (result && Array.isArray(result.decodedValues)) {
+                    for (const qrValue of result.decodedValues) {
+                        await sendQrJson(qrValue, {
+                            decoder: result.decoder || "unknown",
+                            presenceCandidate: result.presenceCandidate,
+                            inferenceMs: result.inferenceMs,
+                            frameWidth: result.frameWidth,
+                            frameHeight: result.frameHeight
+                        });
+                    }
+                    if (result.decodedValues.length) {
+                        missStreak = 0;
+                    } else {
+                        missStreak += 1;
+                    }
+                    if (!result.decodedValues.length && (!lastStatusAt || timestamp - lastStatusAt >= statusIntervalMs)) {
+                        lastStatusAt = timestamp;
+                        const decoder = result.decoder || "none";
+                        const presence = result.presenceCandidate === true ? "yes" : "no";
+                        setStatus(
+                            `Scanning... No QR yet.\n` +
+                            `Decoder: ${decoder}\n` +
+                            `Presence candidate: ${presence}\n` +
+                            `Inference: ${result.inferenceMs} ms\n` +
+                            `Frame: ${result.frameWidth}x${result.frameHeight}`
+                        );
+                    }
+                }
+            } catch (error) {
+                setStatus(`Scan error: ${error.message}`, true);
+            }
+        }
+
+        requestAnimationFrame(scanLoop);
+    }
+
+    async function startCamera() {
+        if (!navigator.mediaDevices?.getUserMedia) {
+            setStatus("getUserMedia is not supported in this browser.", true);
+            return;
+        }
+
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                    facingMode: {ideal: "environment"},
+                    width: {ideal: 1920},
+                    height: {ideal: 1080}
+                },
+                audio: false
+            });
+
+            video.srcObject = stream;
+            await video.play();
+
+            scanning = true;
+            lastScanAt = 0;
+            lastStatusAt = 0;
+            scanInFlight = false;
+            missStreak = 0;
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+            setStatus("Camera started. Backend model scan active...");
+            requestAnimationFrame(scanLoop);
+        } catch (error) {
+            setStatus(`Camera error: ${error.message}`, true);
+        }
+    }
+
+    function stopCamera() {
+        scanning = false;
+
+        if (stream) {
+            stream.getTracks().forEach((track) => track.stop());
+            stream = null;
+        }
+
+        video.srcObject = null;
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        setStatus("Camera stopped.");
+    }
+
+    startBtn.addEventListener("click", startCamera);
+    stopBtn.addEventListener("click", stopCamera);
+    window.addEventListener("beforeunload", stopCamera);
+</script>
+</body>
+</html>
